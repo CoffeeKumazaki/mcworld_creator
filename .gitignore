@@ -170,3 +170,5 @@ data/dem/*.tif
 data/dem/**/*.tif
 
 .DS_Store
+
+*.mcworld
