@@ -29,7 +29,9 @@ def _pixel_size_meters(src):
     return px_m, py_m
 
 
-def tiff_to_frame(tiff_file, output_folder, resample=True, meters_per_block=1.0, smooth=0.0):
+def tiff_to_frame(tiff_file, output_folder, resample=True, meters_per_block=1.0, smooth=0.0, origin=None):
+    """origin=(X, Z) を渡すと、左上の画素をそのブロック座標に置く（画素は 1 ブロックずつ整数でずらす）。
+    省略時は従来どおり画像の中心を原点にする。"""
     with rasterio.open(tiff_file) as src:
 
         # 幅と高さを取得
@@ -87,13 +89,17 @@ def tiff_to_frame(tiff_file, output_folder, resample=True, meters_per_block=1.0,
         y_coords = y_indices.ravel()
         data = data.ravel()
 
-        # マイクラの基準にする中心の座標を引く
-        x_coords = x_coords - center_x
-        y_coords = y_coords - center_y
+        if origin is not None:
+            x_coords = x_coords.astype(int) + int(origin[0])
+            y_coords = y_coords.astype(int) + int(origin[1])
+        else:
+            # マイクラの基準にする中心の座標を引く
+            x_coords = x_coords - center_x
+            y_coords = y_coords - center_y
 
-        # 小数点以下を排除
-        x_coords = np.trunc(x_coords).astype(int)
-        y_coords = np.trunc(y_coords).astype(int)
+            # 小数点以下を排除
+            x_coords = np.trunc(x_coords).astype(int)
+            y_coords = np.trunc(y_coords).astype(int)
         data = np.trunc(data).astype(int)
 
         # マイクラのブロック座標からregion(.mca)のファイル名を取得
@@ -116,7 +122,7 @@ def tiff_to_frame(tiff_file, output_folder, resample=True, meters_per_block=1.0,
         return df
 
 
-def antennas_to_blocks(tiff_file, antennas_csv, resample=True, meters_per_block=1.0):
+def antennas_to_blocks(tiff_file, antennas_csv, resample=True, meters_per_block=1.0, origin=None):
     """CSV(label,lon,lat) を地形と同じ中心化ロジックでブロック座標(x,z)へ変換。
 
     ``tiff_to_frame`` と同じ「リサンプル後グリッドの画素indexから画像中心を引く」
@@ -151,8 +157,12 @@ def antennas_to_blocks(tiff_file, antennas_csv, resample=True, meters_per_block=
 
     col_orig = (pts["lon"] - t.c) / t.a
     row_orig = (pts["lat"] - t.f) / t.e          # t.e<0 のため (lat-上端)/負 = 正
-    x = np.trunc(col_orig * scale_x - center_x).astype(int)
-    z = np.trunc(row_orig * scale_y - center_y).astype(int)
+    if origin is not None:  # tiff_to_frame(origin=...) と同じく、画素の番号に左上の座標を足す
+        x = np.floor(col_orig * scale_x).astype(int) + int(origin[0])
+        z = np.floor(row_orig * scale_y).astype(int) + int(origin[1])
+    else:
+        x = np.trunc(col_orig * scale_x - center_x).astype(int)
+        z = np.trunc(row_orig * scale_y - center_y).astype(int)
     out = pd.DataFrame({"label": pts["label"].values, "x": x.values, "z": z.values})
     print(f"Antennas: {len(out)} mapped, {n_out} skipped (outside DEM tile)")
     return out
@@ -454,12 +464,19 @@ def _build_one_region(task):
     mesh_block_obj = anvil.Block("minecraft", mesh_block_name) if mesh_block_name else None
 
     region = anvil.EmptyRegion(rx, ry)
-    y = ((cols["y"] - min_value) * scale - 60).astype(int)
+    if "ymc" in cols:  # 外周の帯を作ったときは、地図の列も帯の列も Y を計算済み
+        y = cols["ymc"].astype(int)
+    else:
+        y = ((cols["y"] - min_value) * scale - 60).astype(int)
     y_original = cols["y"]
+    n = len(y)
+    fill_sea = cols.get("fill_sea", np.zeros(n, bool))
+    sand_top = cols.get("sand", np.zeros(n, bool))
+    sea_y = ctx.get("sea_y")
 
-    for xi, yi, zi, road_typei, bh, water, tnm, pad, mesh, y_orig in zip(
+    for xi, yi, zi, road_typei, bh, water, tnm, pad, mesh, y_orig, fill_i, sand_i in zip(
             cols["x"], y, cols["z"], cols["road"], cols["bldg"], cols["water"], cols["tnm"],
-            cols["pad"], cols["mesh"], y_original):
+            cols["pad"], cols["mesh"], y_original, fill_sea, sand_top):
         set_blocks(region, xi, yi, zi, road_typei, tnm, biome=biome,
                    canyon_layer_map=canyon_layer_map,
                    canyon_layer_thicknesses=canyon_layer_thicknesses,
@@ -474,6 +491,14 @@ def _build_one_region(task):
                 region.set_if_inside(water_block, xi, yi - i, zi)
         elif water_level_y is not None and yi < water_level_y:
             for wy in range(yi + 1, water_level_y + 1):
+                region.set_if_inside(water_block, xi, wy, zi)
+
+        # 外周の帯: 岸と水底は砂、水面より低い所は水面まで水
+        if sand_i:
+            for i in range(3):
+                region.set_if_inside(sand, xi, yi - i, zi)
+        if fill_i:
+            for wy in range(yi + 1, sea_y + 1):
                 region.set_if_inside(water_block, xi, wy, zi)
 
     # アンテナ位置マーカー: 地表ブロックを光るブロックで置換（1ブロック）
@@ -542,11 +567,52 @@ def write_extended_height_datapack(output_folder, min_y, height, logical_height,
     print("  then copy the generated 'region' folder into that world.")
 
 
+def _add_seam_band(df, min_value, scale, seam):
+    """地図のまわりに外周の帯の列を足す（seam.py）。全行に計算済みの Y（ymc）と、帯の水・砂の印を付ける。"""
+    import seam as seam_mod
+
+    ymc = ((df["y"] - min_value) * scale - 60).astype(int).to_numpy()
+    xs, zs = df["x"].to_numpy(), df["z"].to_numpy()
+    x0, z0 = int(xs.min()), int(zs.min())
+    W, H = int(xs.max()) - x0 + 1, int(zs.max()) - z0 + 1
+    if len(df) != W * H or df.duplicated(subset=["x", "z"]).any():
+        raise ValueError("外周の帯は、地図が欠けや重なりのない長方形のときだけ作れます（--origin を指定してください）")
+    map_y = np.zeros((H, W), np.int32)
+    map_y[zs - z0, xs - x0] = ymc
+    map_water = np.zeros((H, W), bool)
+    map_water[zs - z0, xs - x0] = df["water"].fillna(-1).to_numpy() > 0
+
+    band, info = seam_mod.build_band(map_y, map_water, x0, z0, seam["seed"], seam["band"],
+                                     warp=seam["warp"], noise_seed=seam["noise_seed"], sea_y=seam["sea_y"],
+                                     inner=seam.get("inner", 0))
+    print(f"Seam band: {info}")
+    # 地図の縁の内側の列は、高さと水・砂の印を書き換える
+    fill_grid = np.zeros((H, W), bool)
+    sand_grid = np.zeros((H, W), bool)
+    im = band["is_map"]
+    mz, mx = band["z"][im] - z0, band["x"][im] - x0
+    map_y[mz, mx] = band["y"][im]
+    fill_grid[mz, mx] = band["fill_sea"][im]
+    sand_grid[mz, mx] = band["sand"][im]
+    df = df.assign(ymc=map_y[zs - z0, xs - x0], fill_sea=fill_grid[zs - z0, xs - x0],
+                   sand=sand_grid[zs - z0, xs - x0])
+    region_dir = os.path.dirname(df["region"].iloc[0])
+    bx, bz = band["x"][~im], band["z"][~im]
+    band_df = pd.DataFrame({
+        "x": bx, "z": bz, "y": np.nan,
+        "region": [f"{region_dir}/r.{rx}.{rz}.mca" for rx, rz in zip(bx // 512, bz // 512)],
+        "road": np.nan, "bldg": -1, "water": -1, "tnm": -1, "pad": -1, "mesh": -1,
+        "ymc": band["y"][~im], "fill_sea": band["fill_sea"][~im], "sand": band["sand"][~im],
+    })
+    return pd.concat([df, band_df], ignore_index=True)
+
+
 def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=None, biome=None, water_level=None,
               extend_height=False, max_height=None, datapack_format=12, output_folder=None, resume=False, jobs=None,
               antennas=None, road_block="gray_concrete_powder",
               pad_df=None, pad_block="smooth_sandstone",
-              mesh_df=None, mesh_block="light_gray_concrete"):
+              mesh_df=None, mesh_block="light_gray_concrete",
+              anchor=None, seam=None, origin=None):
 
     # 0より大きい値の最小値を取得
     min_value = df[df['y'] > 0]['y'].min()
@@ -564,6 +630,14 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
             scale = 1.0
     else:
         print(f"Manual scale: {scale}")
+
+    if anchor is not None:
+        # 標高 anchor_value が Y=anchor_y に来るよう、Y = (v - min_value) * scale - 60 の min_value を決める
+        anchor_value, anchor_y = anchor
+        min_value = anchor_value - (anchor_y + 60) / scale
+        print(f"Anchor: elevation {anchor_value} -> MC Y={anchor_y} "
+              f"(min {df['y'].min()} -> Y={int((df['y'].min() - min_value) * scale - 60)}, "
+              f"max {max_value} -> Y={int((max_value - min_value) * scale - 60)})")
 
     # 地形の最高 Y（マッピング後）。バニラ上限(319)を超えるなら高さ拡張が必要
     required_max_y = int(math.ceil((max_value - min_value) * scale - 60))
@@ -604,8 +678,9 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
                   f"{anvil.world_height.WORLD_MAX_Y}; everything above will be clipped flat.")
             print("       Pass --extend-height to remove the limit, or lower --scale.")
 
-    # yが0の行に64を加算
-    df['y'] = df['y'].replace(0, min_value)
+    # yが0の行に64を加算（高さの基準を指定したときは 0 も実際の標高として扱う）
+    if anchor is None:
+        df['y'] = df['y'].replace(0, min_value)
     # df.mask(df["y"] == 0, min_value, inplace=True)
 
     if road_df is not None:
@@ -643,6 +718,9 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
         df = pd.merge(df, mesh_df[['x', 'z', 'mesh']], on=['x', 'z'], how='left')
     else:
         df['mesh'] = -1
+
+    if seam is not None:
+        df = _add_seam_band(df, min_value, scale, seam)
 
     # Canyon レイヤーマップをスケール適用後の高さで生成
     canyon_layer_map = None
@@ -682,6 +760,13 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
         "world_max_y": int(anvil.world_height.WORLD_MAX_Y),
         "water_level": None if water_level is None else float(water_level),
     }
+    # 新しい指定は、使ったときだけ記録する（以前の出力の manifest と比べられるように）
+    if origin is not None:
+        manifest["origin"] = [int(origin[0]), int(origin[1])]
+    if anchor is not None:
+        manifest["anchor"] = [float(anchor[0]), int(anchor[1])]
+    if seam is not None:
+        manifest["seam"] = {k: (str(v) if k == "seed" else v) for k, v in seam.items()}
     manifest_path = None
     if output_folder is not None:
         region_dir = os.path.join(output_folder, "region")
@@ -725,6 +810,9 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
                 "pad": group["pad"].to_numpy(),
                 "mesh": group["mesh"].to_numpy(),
             }
+            for k in ("ymc", "fill_sea", "sand"):  # 外周の帯を作ったときだけある列
+                if k in group:
+                    cols[k] = group[k].to_numpy()
             yield (region_path, rx, ry, cols, resume)
 
     # アンテナマーカー: (x,z)を地形dfに突き合わせて標高→地表Yを求め、region毎にまとめる。
@@ -754,6 +842,7 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
         "road_block_name": road_block,
         "pad_block_name": pad_block,
         "mesh_block_name": mesh_block,
+        "sea_y": None if seam is None else int(seam["sea_y"]),
     }
 
     n_jobs = os.cpu_count() if jobs is None else max(1, int(jobs))
@@ -830,7 +919,50 @@ if __name__ == "__main__":
                         help="既に書き出し済みのregion(.mca)をスキップして続きから生成")
     parser.add_argument("--jobs", type=int, default=None,
                         help="region生成の並列プロセス数（既定=CPUコア数、1で逐次）")
+    parser.add_argument("--origin", type=str, default=None,
+                        help="地図の左上の画素を置くブロック座標 X,Z（例: --origin=-4201,1562）。"
+                             "省略時は従来どおり画像の中心を原点にする")
+    parser.add_argument("--anchor", type=str, default=None,
+                        help="高さの基準 標高:Y（例: --anchor=-2:62 で標高-2をY=62に置く）。"
+                             "省略時は従来どおり最低点をY=-60にする。--scale はこの基準を中心に効く")
+    parser.add_argument("--seam-seed", type=str, default=None,
+                        help="外周の帯でつなぐシードの地表（scripts/read_bedrock_surface.py の npz）。"
+                             "--origin と --anchor が必要")
+    parser.add_argument("--seam-band", type=int, default=96,
+                        help="外周の帯の幅（ブロック、既定96）。外の縁は16の倍数へ外向きにそろえる")
+    parser.add_argument("--seam-inner", type=str, default=None,
+                        help="地図の縁から内側この幅（ブロック）も移り変わりに使い、地図の高さをシードの地表へ近づける。"
+                             "1つの値か 西,東,北,南 の4つ（既定0。地図と周りの高さの差が大きいとき用。この範囲の地形は実際と変わる）")
+    parser.add_argument("--seam-warp", type=float, default=0.6,
+                        help="帯の中のつなぎ方をゆらす強さ（既定0.6、0で縁と平行な直線の水際）")
+    parser.add_argument("--seam-noise-seed", type=int, default=1, help="帯のゆらぎの乱数の種（既定1）")
+    parser.add_argument("--sea-y", type=int, default=62,
+                        help="帯の中で水を満たす水面のY（既定62。統合版の海と川の水面）")
     args = parser.parse_args()
+
+    origin = None
+    if args.origin is not None:
+        ox, oz = (int(v) for v in args.origin.split(","))
+        origin = (ox, oz)
+    anchor = None
+    if args.anchor is not None:
+        av, ay = args.anchor.split(":")
+        anchor = (float(av), int(ay))
+    seam = None
+    if args.seam_seed is not None:
+        if origin is None or anchor is None:
+            parser.error("--seam-seed には --origin と --anchor が必要です")
+        seam = {"seed": args.seam_seed, "band": args.seam_band, "warp": args.seam_warp,
+                "noise_seed": args.seam_noise_seed, "sea_y": args.sea_y}
+        if args.seam_inner:
+            try:
+                vals = [int(v) for v in args.seam_inner.split(",")]
+            except ValueError:
+                vals = []
+            if len(vals) not in (1, 4) or min(vals) < 0:
+                parser.error("--seam-inner は 0 以上の 1 つの値か、西,東,北,南 の 4 つです")
+            if any(vals):  # 0 以外を指定したときだけ manifest に入れる（以前の出力と比べられるように）
+                seam["inner"] = vals[0] if len(vals) == 1 else vals
 
     resample = not args.no_resample
 
@@ -846,28 +978,28 @@ if __name__ == "__main__":
     print(f"Reading tiff file: {tiff_file}")
     mpb = args.meters_per_block
     df = tiff_to_frame(tiff_file, output_folder, resample=resample, meters_per_block=mpb,
-                       smooth=args.smooth)
+                       smooth=args.smooth, origin=origin)
     df_road = None
     df_bldg = None
     df_water = None
     df_tnm = None
     # 道路ファイルを読み込む
     if road_file is not None:
-        df_road = tiff_to_frame(road_file, output_folder, resample=resample, meters_per_block=mpb)
+        df_road = tiff_to_frame(road_file, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
 
     if bldg_file is not None:
-        df_bldg = tiff_to_frame(bldg_file, output_folder, resample=resample, meters_per_block=mpb)
+        df_bldg = tiff_to_frame(bldg_file, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
 
     if water_file is not None:
-        df_water = tiff_to_frame(water_file, output_folder, resample=resample, meters_per_block=mpb)
+        df_water = tiff_to_frame(water_file, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
     if tnm_file is not None:
-        df_tnm = tiff_to_frame(tnm_file, output_folder, resample=resample, meters_per_block=mpb)
+        df_tnm = tiff_to_frame(tnm_file, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
     df_pad = None
     if args.pad is not None:
-        df_pad = tiff_to_frame(args.pad, output_folder, resample=resample, meters_per_block=mpb)
+        df_pad = tiff_to_frame(args.pad, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
     df_mesh = None
     if args.mesh is not None:
-        df_mesh = tiff_to_frame(args.mesh, output_folder, resample=resample, meters_per_block=mpb)
+        df_mesh = tiff_to_frame(args.mesh, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
 
     # アンテナ座標を地形と同じグリッドでブロック座標へ変換（CSVごとにブロックを対応付け）
     antennas = None
@@ -876,7 +1008,7 @@ if __name__ == "__main__":
         dys = args.antenna_dy or []
         antennas = []
         for i, csv_path in enumerate(args.antennas):
-            adf = antennas_to_blocks(tiff_file, csv_path, resample=resample, meters_per_block=mpb)
+            adf = antennas_to_blocks(tiff_file, csv_path, resample=resample, meters_per_block=mpb, origin=origin)
             antennas.append((adf, blocks[i] if i < len(blocks) else "sea_lantern",
                              dys[i] if i < len(dys) else 0))
 
@@ -889,4 +1021,5 @@ if __name__ == "__main__":
               antennas=antennas,
               road_block=args.road_block,
               pad_df=df_pad, pad_block=args.pad_block,
-              mesh_df=df_mesh, mesh_block=args.mesh_block)
+              mesh_df=df_mesh, mesh_block=args.mesh_block,
+              anchor=anchor, seam=seam, origin=origin)
