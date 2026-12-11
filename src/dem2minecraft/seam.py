@@ -22,6 +22,8 @@ UNKNOWN = -999
 CHUNK = 16
 DELTA_SIGMA = 48  # 地図の中で足す「シードとの高さの差」をなめらかにする幅（ブロック）
 RIVER_FADE = 48  # 水面の高さの川のまわりで、足す量を 0 から元へ戻す距離（ブロック）
+PROTECT_FADE = 64  # 変えない範囲のまわりで、足す量を 0 から元へ戻す距離（ブロック）
+EDGE_SIGMA = 24  # 帯の中で縁の高さを縁に沿ってなめらかにする幅（ブロック）
 
 
 def load_seed_surface(path):
@@ -33,11 +35,14 @@ def _align_down(v):
     return (v // CHUNK) * CHUNK
 
 
-def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, noise_seed=1, sea_y=62, inner=0):
+def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, noise_seed=1, sea_y=62, inner=0,
+               protect=None):
     """帯の列と、地図の縁の内側 inner ブロックの列を作る。inner は 1 つの値か (西, 東, 北, 南)。
 
     map_y: 地図の各列の地表 Y（[z, x]、int）。
     map_water: 地図の各列が水か（[z, x]、bool）。
+    protect: 地図の各列を変えないか（[z, x]、bool、省略可）。inner で高さを下げるとき、この範囲は高さも水も変えず、
+      近づくほど下げる量を 0 へ近づける。
     map_x0, map_z0: map_y[0, 0] のブロック座標。
 
     返り値: dict(x, z, y, fill_sea, sand, is_map) … 移り変わりの範囲の列（1 次元配列。is_map は地図の中の列）、と情報の dict。
@@ -131,18 +136,30 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
         kx, kz = np.clip(ax_t, 0, 1) ** 4, np.clip(az_t, 0, 1) ** 4
         edge_delta = np.where(kx + kz > 0, (kx * d_x + kz * d_z) / np.maximum(kx + kz, 1e-9), 0.0)
         delta = (1 - u) * edge_delta + u * delta
+        # 帯の中では、縁の高さを縁と垂直に延ばすと、起伏の多い縁では凸凹がそのまま筋になる。
+        # 縁から離れるほど、縁に沿ってなめらかにした高さへ移す（地図の縁では元の高さ）。
+        # base を変えた分は delta から引き、帯の外の縁ではシードの地表と一致させたままにする
+        su = np.clip(u0 * 3, 0, 1)  # 帯の 3 分の 1 ほどで、なめらかな高さに移り終える
+        su = su * su * (3 - 2 * su)
+        base_s = np.where(is_map, base, (1 - su) * base + su * gaussian_filter(base, EDGE_SIGMA))
+        delta = delta + (base - base_s)
+        base = base_s
         # 水面の高さの川（出口へ続く川）のまわりでは、足す量を川からの距離に応じて 0 へ近づける
         # （川の高さを保ちつつ、川岸を崖にしない）。帯の中では、地図の縁での減らし方から、
         # 帯の外の縁で 1（＝シードの地表）へ移す（地図の縁でも外の縁でも高さがつながる）
+        # 変えない範囲（protect）のまわりも同じように、距離に応じて足す量を 0 へ近づける
+        def fade(mask, dist):
+            k = np.clip(distance_transform_edt(~mask) / dist, 0, 1)
+            return k * k * (3 - 2 * k)
+
+        keep = np.ones((H, W), np.float64)
         sea_river_map = map_water & (map_y <= sea_y)
         if sea_river_map.any():
-            d = distance_transform_edt(~sea_river_map)
-            keep = np.clip(d / RIVER_FADE, 0, 1)
-            keep = keep * keep * (3 - 2 * keep)
-            keep_edge = keep[tz, tx]  # 地図の中は自分、帯は一番近い地図の縁の値
-            atten = np.where(is_map, keep_edge, keep_edge + (1 - keep_edge) * u)
-        else:
-            atten = 1.0
+            keep *= fade(sea_river_map, RIVER_FADE)
+        if protect is not None and protect.any():
+            keep *= fade(protect, PROTECT_FADE)
+        keep_edge = keep[tz, tx]  # 地図の中は自分、帯は一番近い地図の縁の値
+        atten = np.where(is_map, keep_edge, keep_edge + (1 - keep_edge) * u)
         Y = np.round(base + w * atten * delta).astype(np.int32)
     else:
         Y = np.round((1 - w) * base + w * sg).astype(np.int32)
@@ -153,6 +170,8 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
     Y = np.where(edge_exit & (t0 < 1), np.minimum(Y, sea_y - 3), Y)
     # 地図の川（map_water）はそのまま地表に水を置くので、満たす水と砂の対象から外す
     land = zone & ~(is_map & map_water[tz, tx])
+    if protect is not None:  # 変えない範囲には水も砂も置かない
+        land &= ~(is_map & protect[tz, tx])
     fill_sea = land & (Y < sea_y)
     near = binary_dilation(fill_sea, iterations=3)
     sand = land & (fill_sea | (near & (Y <= sea_y + 1)))
@@ -162,6 +181,7 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
         "band_wens": [int(bw), int(be), int(bn), int(bs)], "inner_wens": [int(iw), int(ie), int(i_n), int(i_s)],
         "band_columns": int(in_band.sum()), "inner_columns": int((zone & is_map).sum()),
         "unknown_seed_columns": int(unknown.sum()),
+        "protected_columns": 0 if protect is None else int(protect.sum()),
         # 外の縁はシードの地表が分かっている列だけ（欠けがあれば上で止めている）
         "outer_edge_max_diff": int(np.abs(Y[outer & seed_known] - np.round(sg[outer & seed_known])).max())
         if (outer & seed_known).any() else 0,

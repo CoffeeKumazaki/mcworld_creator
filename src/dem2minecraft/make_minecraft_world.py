@@ -581,10 +581,14 @@ def _add_seam_band(df, min_value, scale, seam):
     map_y[zs - z0, xs - x0] = ymc
     map_water = np.zeros((H, W), bool)
     map_water[zs - z0, xs - x0] = df["water"].fillna(-1).to_numpy() > 0
+    map_protect = None
+    if "protect" in df:
+        map_protect = np.zeros((H, W), bool)
+        map_protect[zs - z0, xs - x0] = df["protect"].fillna(0).to_numpy() != 0
 
     band, info = seam_mod.build_band(map_y, map_water, x0, z0, seam["seed"], seam["band"],
                                      warp=seam["warp"], noise_seed=seam["noise_seed"], sea_y=seam["sea_y"],
-                                     inner=seam.get("inner", 0))
+                                     inner=seam.get("inner", 0), protect=map_protect)
     print(f"Seam band: {info}")
     # 地図の縁の内側の列は、高さと水・砂の印を書き換える
     fill_grid = np.zeros((H, W), bool)
@@ -612,7 +616,7 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
               antennas=None, road_block="gray_concrete_powder",
               pad_df=None, pad_block="smooth_sandstone",
               mesh_df=None, mesh_block="light_gray_concrete",
-              anchor=None, seam=None, origin=None):
+              anchor=None, seam=None, origin=None, protect_df=None):
 
     # 0より大きい値の最小値を取得
     min_value = df[df['y'] > 0]['y'].min()
@@ -720,6 +724,9 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
         df['mesh'] = -1
 
     if seam is not None:
+        if protect_df is not None:
+            df = pd.merge(df, protect_df.rename(columns={'y': 'protect'})[['x', 'z', 'protect']],
+                          on=['x', 'z'], how='left')
         df = _add_seam_band(df, min_value, scale, seam)
 
     # Canyon レイヤーマップをスケール適用後の高さで生成
@@ -933,6 +940,9 @@ if __name__ == "__main__":
     parser.add_argument("--seam-inner", type=str, default=None,
                         help="地図の縁から内側この幅（ブロック）も移り変わりに使い、地図の高さをシードの地表へ近づける。"
                              "1つの値か 西,東,北,南 の4つ（既定0。地図と周りの高さの差が大きいとき用。この範囲の地形は実際と変わる）")
+    parser.add_argument("--seam-protect", type=str, default=None,
+                        help="変えない範囲の tif（--tiff と同じ格子。0 以外の画素は --seam-inner でも高さと水を変えず、"
+                             "近づくほど下げる量を 0 へ近づける）")
     parser.add_argument("--seam-warp", type=float, default=0.6,
                         help="帯の中のつなぎ方をゆらす強さ（既定0.6、0で縁と平行な直線の水際）")
     parser.add_argument("--seam-noise-seed", type=int, default=1, help="帯のゆらぎの乱数の種（既定1）")
@@ -963,6 +973,10 @@ if __name__ == "__main__":
                 parser.error("--seam-inner は 0 以上の 1 つの値か、西,東,北,南 の 4 つです")
             if any(vals):  # 0 以外を指定したときだけ manifest に入れる（以前の出力と比べられるように）
                 seam["inner"] = vals[0] if len(vals) == 1 else vals
+        if args.seam_protect:
+            seam["protect"] = args.seam_protect
+    elif args.seam_protect:
+        parser.error("--seam-protect は --seam-seed と一緒に使います")
 
     resample = not args.no_resample
 
@@ -997,6 +1011,10 @@ if __name__ == "__main__":
     df_pad = None
     if args.pad is not None:
         df_pad = tiff_to_frame(args.pad, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
+    df_protect = None
+    if args.seam_protect is not None:
+        df_protect = tiff_to_frame(args.seam_protect, output_folder, resample=resample, meters_per_block=mpb,
+                                   origin=origin)
     df_mesh = None
     if args.mesh is not None:
         df_mesh = tiff_to_frame(args.mesh, output_folder, resample=resample, meters_per_block=mpb, origin=origin)
@@ -1022,4 +1040,4 @@ if __name__ == "__main__":
               road_block=args.road_block,
               pad_df=df_pad, pad_block=args.pad_block,
               mesh_df=df_mesh, mesh_block=args.mesh_block,
-              anchor=anchor, seam=seam, origin=origin)
+              anchor=anchor, seam=seam, origin=origin, protect_df=df_protect)
