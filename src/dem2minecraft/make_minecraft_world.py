@@ -180,6 +180,13 @@ gray_concrete_powder = anvil.Block("minecraft", "gray_concrete_powder")
 white_concrete = anvil.Block("minecraft", "white_concrete")
 light_gray_concrete = anvil.Block("minecraft", "light_gray_concrete")
 water_block = anvil.Block("minecraft", "water")
+# 木（--trees）。葉は幹から離れても消えないよう persistent にする
+TREE_KINDS = (
+    (anvil.Block("minecraft", "oak_log", {"axis": "y"}), anvil.Block("minecraft", "oak_leaves", {"persistent": "true"})),
+    (anvil.Block("minecraft", "birch_log", {"axis": "y"}),
+     anvil.Block("minecraft", "birch_leaves", {"persistent": "true"})),
+)
+TREE_MARGIN = 3  # 葉が region の境で切れないよう、region の端からこの距離より内側にだけ木を置く
 
 # 砂漠系バイオームの地表/地下ブロック
 sand = anvil.Block("minecraft", "sand")
@@ -473,10 +480,14 @@ def _build_one_region(task):
     fill_sea = cols.get("fill_sea", np.zeros(n, bool))
     sand_top = cols.get("sand", np.zeros(n, bool))
     sea_y = ctx.get("sea_y")
+    fill_to = cols.get("fill_to", np.full(n, sea_y if sea_y is not None else 0))
+    tree_cols = cols.get("tree", np.zeros(n, bool))
+    seabed = anvil.Block("minecraft", ctx["seabed_block"]) if ctx.get("seabed_block") else None
+    tree_seed = ctx.get("tree_seed", 1)
 
-    for xi, yi, zi, road_typei, bh, water, tnm, pad, mesh, y_orig, fill_i, sand_i in zip(
+    for xi, yi, zi, road_typei, bh, water, tnm, pad, mesh, y_orig, fill_i, sand_i, fill_to_i, tree_i in zip(
             cols["x"], y, cols["z"], cols["road"], cols["bldg"], cols["water"], cols["tnm"],
-            cols["pad"], cols["mesh"], y_original, fill_sea, sand_top):
+            cols["pad"], cols["mesh"], y_original, fill_sea, sand_top, fill_to, tree_cols):
         set_blocks(region, xi, yi, zi, road_typei, tnm, biome=biome,
                    canyon_layer_map=canyon_layer_map,
                    canyon_layer_thicknesses=canyon_layer_thicknesses,
@@ -490,6 +501,9 @@ def _build_one_region(task):
             for i in range(3):  ## 水深3
                 region.set_if_inside(water_block, xi, yi - i, zi)
         elif water_level_y is not None and yi < water_level_y:
+            if seabed is not None:  # 水の底（--seabed-block）
+                for i in range(3):
+                    region.set_if_inside(seabed, xi, yi - i, zi)
             for wy in range(yi + 1, water_level_y + 1):
                 region.set_if_inside(water_block, xi, wy, zi)
 
@@ -497,9 +511,11 @@ def _build_one_region(task):
         if sand_i:
             for i in range(3):
                 region.set_if_inside(sand, xi, yi - i, zi)
-        if fill_i:
-            for wy in range(yi + 1, sea_y + 1):
+        if fill_i:  # 水面は列ごと（帯の川は水辺へ向かって下がる。ほかは sea_y）
+            for wy in range(yi + 1, int(fill_to_i) + 1):
                 region.set_if_inside(water_block, xi, wy, zi)
+        if tree_i:
+            _place_tree(region, int(xi), int(yi), int(zi), coord_hash(int(xi), 1, int(zi), tree_seed))
 
     # アンテナ位置マーカー: 地表ブロックを光るブロックで置換（1ブロック）
     if antenna_markers:
@@ -567,6 +583,63 @@ def write_extended_height_datapack(output_folder, min_y, height, logical_height,
     print("  then copy the generated 'region' folder into that world.")
 
 
+def _mark_trees(df, y, density, seed, water_level_y):
+    """木を置く列に印を付ける（bool 配列）。草の地表で、平らで、水・道・建物・変えない範囲から離れた所に、
+    座標のハッシュで決めた割合 density だけ置く。葉が region の境で切れない所に限る。"""
+    from scipy.ndimage import binary_dilation, maximum_filter, minimum_filter
+
+    xs, zs = df["x"].to_numpy(), df["z"].to_numpy()
+    x0, z0 = int(xs.min()), int(zs.min())
+    W, H = int(xs.max()) - x0 + 1, int(zs.max()) - z0 + 1
+    gy = np.full((H, W), -10_000, np.int64)
+    gy[zs - z0, xs - x0] = y
+
+    def col(name, default):
+        return df[name].fillna(default).to_numpy() if name in df else np.full(len(df), default)
+
+    blocked = (col("water", -1) > 0) | (col("road", 0) > 100) | (col("bldg", -1) > 0) | (col("tnm", -1) > 0) \
+        | (col("pad", -1) > 200) | (col("mesh", -1) > 200) | col("fill_sea", False).astype(bool) \
+        | col("sand", False).astype(bool)
+    wet_rows = (col("water", -1) > 0) | col("fill_sea", False).astype(bool)
+    if water_level_y is not None:
+        blocked |= y <= water_level_y  # 水面と同じ高さの平地にも置かない
+        wet_rows |= y < water_level_y  # --water-level で満たす列も水として扱う
+    gb = np.ones((H, W), bool)
+    gb[zs - z0, xs - x0] = blocked
+    wet = np.zeros((H, W), bool)
+    wet[zs - z0, xs - x0] = wet_rows
+    near_wet = binary_dilation(wet, iterations=3)
+    # 変えない範囲には幹も葉も入れない（葉は幹から 2 列まで広がるので、範囲から 2 列以内にも置かない）
+    prot = np.zeros((H, W), bool)
+    prot[zs - z0, xs - x0] = col("protect", 0) != 0
+    if prot.any():
+        gb |= binary_dilation(prot, iterations=2, structure=np.ones((3, 3), bool))
+    flat = (maximum_filter(gy, size=3) - minimum_filter(gy, size=3)) <= 2
+    ok = ~gb & ~near_wet & flat
+    h = np.array([coord_hash(int(x), 0, int(z), seed) for x, z in zip(xs, zs)], np.uint64)
+    pick = (h.astype(np.float64) / 2**32) < density
+    lx, lz = np.mod(xs, 512), np.mod(zs, 512)
+    inside = (lx >= TREE_MARGIN) & (lx <= 511 - TREE_MARGIN) & (lz >= TREE_MARGIN) & (lz <= 511 - TREE_MARGIN)
+    return ok[zs - z0, xs - x0] & pick & inside & (y < anvil.world_height.WORLD_MAX_Y - 10)
+
+
+def _place_tree(region, x, y, z, h):
+    """(x, y, z) の地表の上に、幹の高さ 4〜6 の木を置く。種類と形は座標のハッシュで決める。"""
+    log, leaves = TREE_KINDS[1] if (h >> 3) % 4 == 0 else TREE_KINDS[0]  # 4 本に 1 本は白樺
+    trunk = 4 + (h >> 8) % 3
+    top = y + trunk
+    for dy, r in ((-2, 2), (-1, 2), (0, 1), (1, 1)):
+        for ox in range(-r, r + 1):
+            for oz in range(-r, r + 1):
+                if r == 2 and abs(ox) == 2 and abs(oz) == 2 and ((h >> (ox + oz + 12)) & 1):
+                    continue  # 角を一部欠いて丸く見せる
+                if dy == 1 and abs(ox) == 1 and abs(oz) == 1:
+                    continue
+                region.set_if_inside(leaves, x + ox, top + dy, z + oz)
+    for k in range(1, trunk + 1):
+        region.set_if_inside(log, x, y + k, z)
+
+
 def _add_seam_band(df, min_value, scale, seam):
     """地図のまわりに外周の帯の列を足す（seam.py）。全行に計算済みの Y（ymc）と、帯の水・砂の印を付ける。"""
     import seam as seam_mod
@@ -598,8 +671,15 @@ def _add_seam_band(df, min_value, scale, seam):
     map_y[mz, mx] = band["y"][im]
     fill_grid[mz, mx] = band["fill_sea"][im]
     sand_grid[mz, mx] = band["sand"][im]
+    dry_grid = np.zeros((H, W), bool)
+    dry_grid[mz, mx] = band["dry"][im]
+    fill_to_grid = np.full((H, W), int(seam["sea_y"]), np.int32)
+    fill_to_grid[mz, mx] = band["fill_to"][im]
     df = df.assign(ymc=map_y[zs - z0, xs - x0], fill_sea=fill_grid[zs - z0, xs - x0],
-                   sand=sand_grid[zs - z0, xs - x0])
+                   sand=sand_grid[zs - z0, xs - x0], fill_to=fill_to_grid[zs - z0, xs - x0])
+    dried = dry_grid[zs - z0, xs - x0]
+    if dried.any():  # 水を抜いた上流の川（内側を下げる範囲に入った所）は、水のない地面にする
+        df.loc[dried, "water"] = -1
     region_dir = os.path.dirname(df["region"].iloc[0])
     bx, bz = band["x"][~im], band["z"][~im]
     band_df = pd.DataFrame({
@@ -607,6 +687,7 @@ def _add_seam_band(df, min_value, scale, seam):
         "region": [f"{region_dir}/r.{rx}.{rz}.mca" for rx, rz in zip(bx // 512, bz // 512)],
         "road": np.nan, "bldg": -1, "water": -1, "tnm": -1, "pad": -1, "mesh": -1,
         "ymc": band["y"][~im], "fill_sea": band["fill_sea"][~im], "sand": band["sand"][~im],
+        "fill_to": band["fill_to"][~im],
     })
     return pd.concat([df, band_df], ignore_index=True)
 
@@ -616,7 +697,7 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
               antennas=None, road_block="gray_concrete_powder",
               pad_df=None, pad_block="smooth_sandstone",
               mesh_df=None, mesh_block="light_gray_concrete",
-              anchor=None, seam=None, origin=None, protect_df=None):
+              anchor=None, seam=None, origin=None, protect_df=None, seabed_block=None, trees=0.0, tree_seed=1):
 
     # 0より大きい値の最小値を取得
     min_value = df[df['y'] > 0]['y'].min()
@@ -729,6 +810,15 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
                           on=['x', 'z'], how='left')
         df = _add_seam_band(df, min_value, scale, seam)
 
+    # 水位のMinecraft Y座標（木の印に使うので先に求める。下でも同じ式で求めている）
+    _wl_y = None if water_level is None else int(np.clip(int((water_level - min_value) * scale - 60),
+                                                          anvil.world_height.WORLD_MIN_Y,
+                                                          anvil.world_height.WORLD_MAX_Y))
+    if trees and trees > 0:
+        ys = df["ymc"].to_numpy() if "ymc" in df else ((df["y"] - min_value) * scale - 60).astype(int).to_numpy()
+        df = df.assign(tree=_mark_trees(df, ys, trees, tree_seed, _wl_y))
+        print(f"Trees: {int(df['tree'].sum())} (density {trees})")
+
     # Canyon レイヤーマップをスケール適用後の高さで生成
     canyon_layer_map = None
     canyon_layer_thicknesses = None
@@ -774,6 +864,10 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
         manifest["anchor"] = [float(anchor[0]), int(anchor[1])]
     if seam is not None:
         manifest["seam"] = {k: (str(v) if k == "seed" else v) for k, v in seam.items()}
+    if seabed_block:
+        manifest["seabed_block"] = seabed_block
+    if trees and trees > 0:
+        manifest["trees"] = [float(trees), int(tree_seed)]
     manifest_path = None
     if output_folder is not None:
         region_dir = os.path.join(output_folder, "region")
@@ -817,7 +911,7 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
                 "pad": group["pad"].to_numpy(),
                 "mesh": group["mesh"].to_numpy(),
             }
-            for k in ("ymc", "fill_sea", "sand"):  # 外周の帯を作ったときだけある列
+            for k in ("ymc", "fill_sea", "sand", "fill_to", "tree"):  # 外周の帯や木を作ったときだけある列
                 if k in group:
                     cols[k] = group[k].to_numpy()
             yield (region_path, rx, ry, cols, resume)
@@ -850,6 +944,8 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
         "pad_block_name": pad_block,
         "mesh_block_name": mesh_block,
         "sea_y": None if seam is None else int(seam["sea_y"]),
+        "seabed_block": seabed_block,
+        "tree_seed": int(tree_seed),
     }
 
     n_jobs = os.cpu_count() if jobs is None else max(1, int(jobs))
@@ -943,6 +1039,12 @@ if __name__ == "__main__":
     parser.add_argument("--seam-protect", type=str, default=None,
                         help="変えない範囲の tif（--tiff と同じ格子。0 以外の画素は --seam-inner でも高さと水を変えず、"
                              "近づくほど下げる量を 0 へ近づける）")
+    parser.add_argument("--seabed-block", type=str, default=None,
+                        help="--water-level で水を満たした所の底のブロック（例: sand。省略時は従来どおり草/土）")
+    parser.add_argument("--trees", type=float, default=0.0,
+                        help="草の地表に木を置く割合（列あたり。例: 0.004。既定0=置かない）。"
+                             "水・道・建物・変えない範囲のそばと急な所には置かない")
+    parser.add_argument("--tree-seed", type=int, default=1, help="木の位置と形を決める乱数の種（既定1）")
     parser.add_argument("--seam-warp", type=float, default=0.6,
                         help="帯の中のつなぎ方をゆらす強さ（既定0.6、0で縁と平行な直線の水際）")
     parser.add_argument("--seam-noise-seed", type=int, default=1, help="帯のゆらぎの乱数の種（既定1）")
@@ -1040,4 +1142,5 @@ if __name__ == "__main__":
               road_block=args.road_block,
               pad_df=df_pad, pad_block=args.pad_block,
               mesh_df=df_mesh, mesh_block=args.mesh_block,
-              anchor=anchor, seam=seam, origin=origin, protect_df=df_protect)
+              anchor=anchor, seam=seam, origin=origin, protect_df=df_protect,
+              seabed_block=args.seabed_block, trees=args.trees, tree_seed=args.tree_seed)
