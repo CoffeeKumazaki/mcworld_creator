@@ -479,15 +479,16 @@ def _build_one_region(task):
     n = len(y)
     fill_sea = cols.get("fill_sea", np.zeros(n, bool))
     sand_top = cols.get("sand", np.zeros(n, bool))
+    dirt_bed = cols.get("dirt", np.zeros(n, bool))
     sea_y = ctx.get("sea_y")
     fill_to = cols.get("fill_to", np.full(n, sea_y if sea_y is not None else 0))
     tree_cols = cols.get("tree", np.zeros(n, bool))
     seabed = anvil.Block("minecraft", ctx["seabed_block"]) if ctx.get("seabed_block") else None
     tree_seed = ctx.get("tree_seed", 1)
 
-    for xi, yi, zi, road_typei, bh, water, tnm, pad, mesh, y_orig, fill_i, sand_i, fill_to_i, tree_i in zip(
+    for xi, yi, zi, road_typei, bh, water, tnm, pad, mesh, y_orig, fill_i, sand_i, dirt_i, fill_to_i, tree_i in zip(
             cols["x"], y, cols["z"], cols["road"], cols["bldg"], cols["water"], cols["tnm"],
-            cols["pad"], cols["mesh"], y_original, fill_sea, sand_top, fill_to, tree_cols):
+            cols["pad"], cols["mesh"], y_original, fill_sea, sand_top, dirt_bed, fill_to, tree_cols):
         set_blocks(region, xi, yi, zi, road_typei, tnm, biome=biome,
                    canyon_layer_map=canyon_layer_map,
                    canyon_layer_thicknesses=canyon_layer_thicknesses,
@@ -511,6 +512,9 @@ def _build_one_region(task):
         if sand_i:
             for i in range(3):
                 region.set_if_inside(sand, xi, yi - i, zi)
+        elif dirt_i:  # 出口の川の地図の縁の近く: 地図の川と同じ土の川床
+            for i in range(3):
+                region.set_if_inside(dirt, xi, yi - i, zi)
         if fill_i:  # 水面は列ごと（帯の川は水辺へ向かって下がる。ほかは sea_y）
             for wy in range(yi + 1, int(fill_to_i) + 1):
                 region.set_if_inside(water_block, xi, wy, zi)
@@ -684,17 +688,20 @@ def _add_seam_band(df, min_value, scale, seam):
     # 地図の縁の内側の列は、高さと水・砂の印を書き換える
     fill_grid = np.zeros((H, W), bool)
     sand_grid = np.zeros((H, W), bool)
+    dirt_grid = np.zeros((H, W), bool)
     im = band["is_map"]
     mz, mx = band["z"][im] - z0, band["x"][im] - x0
     map_y[mz, mx] = band["y"][im]
     fill_grid[mz, mx] = band["fill_sea"][im]
     sand_grid[mz, mx] = band["sand"][im]
+    dirt_grid[mz, mx] = band["dirt"][im]
     dry_grid = np.zeros((H, W), bool)
     dry_grid[mz, mx] = band["dry"][im]
     fill_to_grid = np.full((H, W), int(seam["sea_y"]), np.int32)
     fill_to_grid[mz, mx] = band["fill_to"][im]
     df = df.assign(ymc=map_y[zs - z0, xs - x0], fill_sea=fill_grid[zs - z0, xs - x0],
-                   sand=sand_grid[zs - z0, xs - x0], fill_to=fill_to_grid[zs - z0, xs - x0])
+                   sand=sand_grid[zs - z0, xs - x0], dirt=dirt_grid[zs - z0, xs - x0],
+                   fill_to=fill_to_grid[zs - z0, xs - x0])
     dried = dry_grid[zs - z0, xs - x0]
     if dried.any():  # 水を抜いた上流の川（内側を下げる範囲に入った所）は、水のない地面にする
         df.loc[dried, "water"] = -1
@@ -705,7 +712,7 @@ def _add_seam_band(df, min_value, scale, seam):
         "region": [f"{region_dir}/r.{rx}.{rz}.mca" for rx, rz in zip(bx // 512, bz // 512)],
         "road": np.nan, "bldg": -1, "water": -1, "tnm": -1, "pad": -1, "mesh": -1,
         "ymc": band["y"][~im], "fill_sea": band["fill_sea"][~im], "sand": band["sand"][~im],
-        "fill_to": band["fill_to"][~im],
+        "dirt": band["dirt"][~im], "fill_to": band["fill_to"][~im],
     })
     return pd.concat([df, band_df], ignore_index=True)
 
@@ -929,7 +936,7 @@ def df_to_map(df, road_df=None, bldg_df=None, df_water=None, df_tnm=None, scale=
                 "pad": group["pad"].to_numpy(),
                 "mesh": group["mesh"].to_numpy(),
             }
-            for k in ("ymc", "fill_sea", "sand", "fill_to", "tree"):  # 外周の帯や木を作ったときだけある列
+            for k in ("ymc", "fill_sea", "sand", "dirt", "fill_to", "tree"):  # 外周の帯や木を作ったときだけある列
                 if k in group:
                     cols[k] = group[k].to_numpy()
             yield (region_path, rx, ry, cols, resume)

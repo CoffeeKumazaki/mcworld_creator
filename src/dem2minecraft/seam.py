@@ -13,6 +13,7 @@ make_minecraft_world.py の --seam-seed から使う。地図のまわりに帯�
 - 水: 帯の中で水面（sea_y）より低い所は水面まで水で満たす（シードの湖や海と一続きになる）。
 - 出口の川: 地図の縁で水かつ水面以下の列は、帯の中も川底を水面の 3 下にして外へ延ばす。
 - 岸: 帯の中の水底と、帯の水から 3 ブロック以内で水面+1 以下の地面は砂にする。
+  ただし出口の川は、地図の縁の近くでは地図の川と同じ土の川床・草の岸のままにし、外へ行くほど砂に移す。
 
 シードの地表は scripts/read_bedrock_surface.py で書き出した npz（ground, water_top, x0, z0）。
 """
@@ -30,6 +31,7 @@ EXIT_FLARE = 60  # 出口の川を帯の外の縁までに広げる幅（ブロ�
 RIVER_VALLEY = 24  # 延ばした川の岸の外を谷のように下げる幅（ブロック。坂は 1 ブロックに 1 段）
 MIN_TARGET_WATER = 400  # 上流の川を延ばす行き先にする水辺の最小の大きさ（列）
 SPRING_TAPER = 200  # 上流の川を先細りにする速さ（進み具合 t0 が 0.05 増えるごとに、岸から 10 ブロック水を抜く）
+BED_BLEND = 80  # 出口の川で、地図と同じ土の川床から砂へ移す目安の距離（境目は地図の縁から 20〜60 ブロックあたりでゆらぐ）
 
 
 def load_seed_surface(path):
@@ -51,8 +53,8 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
       近づくほど下げる量を 0 へ近づける。
     map_x0, map_z0: map_y[0, 0] のブロック座標。
 
-    返り値: dict(x, z, y, fill_sea, fill_to, sand, is_map, dry) … 移り変わりの範囲の列（1 次元配列。fill_to は満たす
-      水の水面、is_map は地図の中の列、dry は水を抜いた地図の川の列）、と情報の dict。
+    返り値: dict(x, z, y, fill_sea, fill_to, sand, dirt, is_map, dry) … 移り変わりの範囲の列（1 次元配列。fill_to は
+      満たす水の水面、dirt は川床を土にする列、is_map は地図の中の列、dry は水を抜いた地図の川の列）、と情報の dict。
     """
     from scipy.ndimage import binary_dilation, distance_transform_edt, gaussian_filter
 
@@ -181,6 +183,7 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
     edge_exit = map_water[tz, tx] & (map_y[tz, tx] <= sea_y) & in_band & ~(fx & fz)
     # 延ばす範囲は位置（t0）で決める。ゆらぎで重みが先に 1 になっても途中で途切れないように
     chan = edge_exit & (t0 < 1)
+    exit_zone = np.zeros((AH, AW), bool)  # 出口の川を広げた水路とその岸（帯の中）
     if chan.any():
         # 水路から離れるほど川底の上限を上げて岸を坂にし、帯の外ほど水路の幅を広げる
         # （地図の縁の近くは急な岸、外の縁の近くはゆるい岸。まっすぐな壁の水路にしない）
@@ -189,6 +192,7 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
         slope = 0.6 + 2.4 * (1 - u0)
         cap = sea_y - 3 + np.maximum(0, dc - widen) * slope
         Y = np.where(in_band & (t0 < 1), np.minimum(Y, np.round(cap)).astype(np.int32), Y)
+        exit_zone = in_band & (t0 < 1) & (dc <= widen + 6)
     # 地図の川（map_water）はそのまま地表に水を置くので、満たす水と砂の対象から外す
     land = zone & ~(is_map & map_water[tz, tx])
     if protect is not None:  # 変えない範囲には水も砂も置かない
@@ -231,6 +235,14 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
             land |= dry
     near = binary_dilation(fill_sea, iterations=3)
     sand = land & (fill_sea & (fill_to <= sea_y) | (near & (Y <= sea_y + 1)))
+    # 出口の川: 地図の川は川床が土で岸が草なので、地図の縁の近くは同じにし、外へ行くほど砂に移す。
+    # 境目はゆらぎでずらし、地図の縁に沿った直線で川床の色が切り替わらないようにする
+    dirt = np.zeros((AH, AW), bool)
+    if exit_zone.any():
+        d_edge = np.maximum(np.maximum(map_x0 - wx, wx - mx1), np.maximum(map_z0 - wz, wz - mz1))
+        keep_bed = exit_zone & (d_edge / BED_BLEND + 0.6 * noise <= 0.5)
+        dirt = keep_bed & sand & fill_sea
+        sand &= ~keep_bed
 
     info = {
         "area_x": [int(ax0), int(ax1)], "area_z": [int(az0), int(az1)],
@@ -244,8 +256,8 @@ def build_band(map_y, map_water, map_x0, map_z0, seed_path, band, warp=0.6, nois
         if (outer & seed_known).any() else 0,
     }
     m = zone
-    return dict(x=wx[m], z=wz[m], y=Y[m], fill_sea=fill_sea[m], fill_to=fill_to[m], sand=sand[m], is_map=is_map[m],
-                dry=dry[m]), info
+    return dict(x=wx[m], z=wz[m], y=Y[m], fill_sea=fill_sea[m], fill_to=fill_to[m], sand=sand[m], dirt=dirt[m],
+                is_map=is_map[m], dry=dry[m]), info
 
 
 def _upstream_edge_runs(map_y, map_water, protect, sea_y):
