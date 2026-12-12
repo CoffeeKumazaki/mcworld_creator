@@ -27,6 +27,7 @@ EXT_SIGMA = 12  # 帯の中で地図の縁の高さを広げるぼかしの幅�
 EDGE_BLEND = 32  # 帯に入ってから、縁の高さを広げた高さへ移し終えるまでの距離（ブロック）
 EXT_ITERS = 40  # そのぼかしを繰り返す回数（広がる距離はおよそ EXT_SIGMA * sqrt(EXT_ITERS)）
 EXIT_FLARE = 60  # 出口の川を帯の外の縁までに広げる幅（ブロック、片側）
+RIVER_VALLEY = 24  # 延ばした川の岸の外を谷のように下げる幅（ブロック。坂は 1 ブロックに 1 段）
 MIN_TARGET_WATER = 400  # 上流の川を延ばす行き先にする水辺の最小の大きさ（列）
 SPRING_TAPER = 200  # 上流の川を先細りにする速さ（進み具合 t0 が 0.05 増えるごとに、岸から 10 ブロック水を抜く）
 
@@ -385,11 +386,16 @@ def _extend_river(run, Y, fill_sea, fill_to, target, allowed, is_map, mox, moz, 
     if not touch.any() or np.abs(lvl[touch] - s0).max() > 1:
         return False
     bank = ok & (d > half) & (d <= half + 2) & ~target
-    valley = ok & (d > half + 2) & (d <= half + 12) & ~target
+    valley = ok & (d > half + 2) & (d <= half + 2 + RIVER_VALLEY) & ~target
     Y[chan] = np.minimum(Y[chan], lvl[chan] - 2)
-    Y[bank] = np.maximum(Y[bank], lvl[bank])  # 岸は水面より低くしない（水があふれないように）
-    Y[valley] = np.minimum(Y[valley], (lvl[valley] + (d[valley] - half - 2)).astype(np.int32))
-    Y[valley] = np.maximum(Y[valley], lvl[valley])
+    # 岸は水面より低くせず（水があふれないように）、高すぎる所は水面+1 まで下げる（土手のように残さない）
+    Y[bank] = np.clip(Y[bank], lvl[bank], lvl[bank] + 1)
+    # 谷: 岸の近くは水面すれすれまで下げ、外へ行くほど下げる量を減らして、谷の外の縁で元の高さに戻す
+    dv = d[valley] - half - 2
+    excess = np.maximum(0, Y[valley] - (lvl[valley] + 1 + dv))
+    f = np.clip(1 - dv / RIVER_VALLEY, 0, 1)
+    f = f * f * (3 - 2 * f)
+    Y[valley] = np.maximum(Y[valley] - np.round(excess * f).astype(np.int32), lvl[valley])
     fill_sea[chan] = True
     fill_to[chan] = lvl[chan]
     return True

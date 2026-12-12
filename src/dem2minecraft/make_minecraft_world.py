@@ -515,7 +515,9 @@ def _build_one_region(task):
             for wy in range(yi + 1, int(fill_to_i) + 1):
                 region.set_if_inside(water_block, xi, wy, zi)
         if tree_i:
-            _place_tree(region, int(xi), int(yi), int(zi), coord_hash(int(xi), 1, int(zi), tree_seed))
+            with np.errstate(over="ignore"):
+                th = int(tree_hash(int(xi), int(zi), tree_seed + 7919))
+            _place_tree(region, int(xi), int(yi), int(zi), th)
 
     # アンテナ位置マーカー: 地表ブロックを光るブロックで置換（1ブロック）
     if antenna_markers:
@@ -583,6 +585,21 @@ def write_extended_height_datapack(output_folder, min_y, height, logical_height,
     print("  then copy the generated 'region' folder into that world.")
 
 
+def tree_hash(x, z, seed):
+    """木の位置と形を決めるハッシュ（0..2^32-1）。coord_hash は x が負のとき z が隣どうしでほぼ同じ値になり、
+    木が一列に並んでしまうので、よく混ざる murmur3 の仕上げの式を使う。x, z は int か int の配列。"""
+    m64 = (1 << 64) - 1
+    v = (np.asarray(x, dtype=np.int64).astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+         ^ np.asarray(z, dtype=np.int64).astype(np.uint64) * np.uint64(0xC2B2AE3D27D4EB4F)
+         ^ np.uint64((seed * 0x165667B19E3779F9) & m64))
+    v ^= v >> np.uint64(33)
+    v *= np.uint64(0xFF51AFD7ED558CCD)
+    v ^= v >> np.uint64(33)
+    v *= np.uint64(0xC4CEB9FE1A85EC53)
+    v ^= v >> np.uint64(33)
+    return (v >> np.uint64(32)).astype(np.uint64)
+
+
 def _mark_trees(df, y, density, seed, water_level_y):
     """木を置く列に印を付ける（bool 配列）。草の地表で、平らで、水・道・建物・変えない範囲から離れた所に、
     座標のハッシュで決めた割合 density だけ置く。葉が region の境で切れない所に限る。"""
@@ -616,7 +633,8 @@ def _mark_trees(df, y, density, seed, water_level_y):
         gb |= binary_dilation(prot, iterations=2, structure=np.ones((3, 3), bool))
     flat = (maximum_filter(gy, size=3) - minimum_filter(gy, size=3)) <= 2
     ok = ~gb & ~near_wet & flat
-    h = np.array([coord_hash(int(x), 0, int(z), seed) for x, z in zip(xs, zs)], np.uint64)
+    with np.errstate(over="ignore"):
+        h = tree_hash(xs, zs, seed)
     pick = (h.astype(np.float64) / 2**32) < density
     lx, lz = np.mod(xs, 512), np.mod(zs, 512)
     inside = (lx >= TREE_MARGIN) & (lx <= 511 - TREE_MARGIN) & (lz >= TREE_MARGIN) & (lz <= 511 - TREE_MARGIN)
